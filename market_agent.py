@@ -69,7 +69,7 @@ def load(symbols, demo=False):
         return out
     import yfinance as yf
     tick = [s + SUF for s in symbols]
-    raw = yf.download(tick, period="1y", interval="1d", group_by="ticker",
+    raw = yf.download(tick, period="2y", interval="1d", group_by="ticker",
                       auto_adjust=True, progress=False, threads=True)
     out = {}
     for s, t in zip(symbols, tick):
@@ -169,6 +169,7 @@ def export_json(data, buys, avoid, demo, rows=None):
            "ohlc": {**{s: _ohlc(df, 120) for s, df in data.items()}, **IDX_OHLC},
            "reports": build_reports(rows or {}, demo),
            "buys": [{"s": s, **clean(r)} for s, r in buys], "avoid": [{"s": s, **clean(r)} for s, r in avoid]}
+    LAST_REPORTS.update(out["reports"])
     os.makedirs(DOCS_DIR, exist_ok=True)
     with open(os.path.join(DOCS_DIR, FN("data.json")), "w") as f: _jd(out, f)
     hist = {"updated": out["updated"], "demo": demo, "stocks": {**{s: _hist(df) for s, df in data.items()}, **IDX_HIST}}
@@ -627,6 +628,146 @@ def update_news():
     with open(os.path.join(DOCS_DIR, FN("news.json")), "w") as f: _jd(out, f)
     print(f"news.json written: {len(out['trends'])} trend, {len(out['gold'])} gold, {len(out['silver'])} silver headlines, {len(out['ipos'])} IPOs")
 
+# ---------- predictions: daily (1-5 days) and long-term (6-12 months) ----------
+LAST_REPORTS = {}
+PRED_H, LONG_H = 3, 63          # days ahead used to check how past signals actually played out
+
+def _naive(df):
+    df = df.copy(); idx = pd.DatetimeIndex(df.index)
+    if idx.tz is not None: idx = idx.tz_localize(None)
+    df.index = idx.normalize(); return df[~df.index.duplicated(keep="last")]
+
+def _daily_parts(df):
+    """Seven short-term signals, each -1, 0 or +1 per day; their sum is the daily score (-7 to +7)."""
+    c, h, l, v = df["Close"], df["High"], df["Low"], df["Volume"]
+    sma20, sma50 = c.rolling(20).mean(), c.rolling(50).mean()
+    d = c.diff(); gain, loss = d.clip(lower=0).rolling(14).mean(), (-d.clip(upper=0)).rolling(14).mean()
+    rsi = 100 - 100 / (1 + gain / loss.replace(0, np.nan))
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean(); hist = macd - macd.ewm(span=9, adjust=False).mean()
+    sd = c.rolling(20).std(); pb = (c - (sma20 - 2 * sd)) / (4 * sd).replace(0, np.nan)
+    ret5 = c.pct_change(5); vr = v / v.rolling(20).mean().replace(0, np.nan)
+    hi20, lo20 = c.rolling(20).max().shift(1), c.rolling(20).min().shift(1)
+    i = lambda b: b.fillna(False).astype(int)
+    parts = {"trend": (i(c > sma50) - i(c < sma50), "above its 50-day average", "below its 50-day average"),
+             "macd": (i((hist > 0) & (hist > hist.shift())) - i((hist < 0) & (hist < hist.shift())), "MACD momentum rising", "MACD momentum falling"),
+             "rsi": (i(((rsi >= 40) & (rsi <= 65)) | (rsi < 30)) - i(rsi > 75), "RSI healthy or oversold", "RSI overbought"),
+             "band": (i(pb < 0.1) - i(pb > 0.95), "near the lower Bollinger band", "stretched at the upper Bollinger band"),
+             "swing": (i(ret5 < -0.05) - i(ret5 > 0.08), "5-day pullback (bounce setup)", "extended 5-day run-up"),
+             "volume": (i((vr > 1.5) & (c > c.shift())) - i((vr > 1.5) & (c < c.shift())), "heavy volume on an up day", "heavy volume on a down day"),
+             "break": (i(c > hi20) - i(c < lo20), "20-day breakout", "20-day breakdown")}
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    return sum(p[0] for p in parts.values()), parts, tr.rolling(14).mean()
+
+def _long_parts(c, b):
+    """Price-only long-term signals (these can be back-tested; fundamentals are added afterwards)."""
+    sma50, sma200 = c.rolling(50).mean(), c.rolling(200).mean()
+    mom = c.shift(21) / c.shift(252) - 1
+    rs = c.pct_change(126) - (b.reindex(c.index).ffill().pct_change(126) if b is not None else 0)
+    dd = c / c.rolling(252).max() - 1
+    i = lambda x: x.fillna(False).astype(int)
+    return {"above200": (2 * (i(c > sma200) - i(c < sma200)), "above its 200-day average", "below its 200-day average"),
+            "cross": (i(sma50 > sma200) - i(sma50 < sma200), "50-day average above the 200-day", "50-day average below the 200-day"),
+            "mom": (2 * i(mom > 0.15) + i((mom > 0) & (mom <= 0.15)) - i(mom < -0.10) - i(mom < -0.25), "strong 12-month momentum", "weak 12-month momentum"),
+            "rs": (i(rs > 0.05) - i(rs < -0.05), "outperforming the index over 6 months", "lagging the index over 6 months"),
+            "near": (i(dd > -0.10) - i(dd < -0.35), "close to its 52-week high", "far below its 52-week high")}
+
+def _grp(A, mask, up=True):
+    g = A[mask]
+    if len(g) == 0: return None
+    hit = (g["f"] > 0) if up else (g["f"] < 0)
+    return {"n": int(len(g)), "rate": round(float(hit.mean()) * 100, 1), "avg": round(float(g["f"].mean()) * 100, 2)}
+
+def _fund_adj(f, px, sector=""):
+    """Score adjustments from the fundamentals the agent already fetched. Not back-tested (history is not available)."""
+    adj, pos, neg = 0, [], []
+    num = lambda k: f.get(k) if isinstance(f.get(k), (int, float)) else None
+    up = (num("target") / px - 1) if num("target") and px else None
+    if up is not None:
+        if up >= 0.30: adj += 2; pos.append(f"analyst target {up * 100:.0f}% above the price")
+        elif up >= 0.15: adj += 1; pos.append(f"analyst target {up * 100:.0f}% above the price")
+        elif up <= -0.05: adj -= 1; neg.append("price above the analyst target")
+    rec = str(f.get("rec") or "").lower()
+    if rec in ("buy", "strong_buy"): adj += 1; pos.append("analysts rate it a buy")
+    elif rec in ("sell", "strong_sell", "underperform"): adj -= 2; neg.append("analysts rate it a sell")
+    if num("roe") is not None:
+        if f["roe"] >= 0.15: adj += 1; pos.append("return on equity of 15% or more")
+        elif f["roe"] < 0.05: adj -= 1; neg.append("low return on equity")
+    if num("margin") is not None:
+        if f["margin"] >= 0.12: adj += 1; pos.append("healthy profit margin")
+        elif f["margin"] < 0.03: adj -= 1; neg.append("thin profit margin")
+    if num("de") is not None and f["de"] > 200 and "financ" not in (str(f.get("sector") or sector)).lower(): adj -= 1; neg.append("high debt to equity")
+    if num("pe") is not None and f["pe"] > 60: adj -= 1; neg.append("very high P/E")
+    if num("pe") and num("fpe") and 0 < f["fpe"] < f["pe"]: adj += 1; pos.append("earnings expected to grow (forward P/E below trailing)")
+    return adj, pos, neg, up
+
+def build_predictions(data, reports):
+    bench = None
+    try: bench = _bench_series(["^GSPC"] if US else ["^NSEI"])[1]
+    except Exception: pass
+    r2 = lambda x, n=2: None if x is None else round(float(x), n)
+    D, L, today, last_days = [], [], {}, []
+    for s, raw in data.items():
+        if len(raw) < 130: continue
+        df = _naive(raw); c = df["Close"]; n = len(c); last_days.append(c.index[-1])
+        sc, parts, atr = _daily_parts(df); f3 = c.shift(-PRED_H) / c - 1
+        ok = (np.arange(n) >= 60) & f3.notna().values
+        D.append(pd.DataFrame({"s": sc.values[ok], "f": f3.values[ok], "i": np.arange(n)[ok] - n}))
+        lp = _long_parts(c, bench); ls = sum(p[0] for p in lp.values()); f63 = c.shift(-LONG_H) / c - 1
+        ok2 = (np.arange(n) >= 252) & f63.notna().values
+        if ok2.any(): L.append(pd.DataFrame({"s": ls.values[ok2], "f": f63.values[ok2], "i": np.arange(n)[ok2] - n}))
+        today[s] = {"c": c, "sc": int(sc.iloc[-1]), "parts": parts, "atr": float(atr.iloc[-1]) if pd.notna(atr.iloc[-1]) else None, "lp": lp, "ls": int(ls.iloc[-1])}
+    if not D: raise ValueError("not enough price history for predictions")
+    A = pd.concat(D); rec = A["i"] >= -(126 + PRED_H)
+    base_up, base_dn = float((A.f > 0).mean()), float((A.f < 0).mean())
+    dstats = {"horizon_days": PRED_H, "stocks": len(D), "base_up": r2(base_up * 100, 1), "base_down": r2(base_dn * 100, 1), "base_avg": r2(A.f.mean() * 100),
+              "buy": _grp(A, A.s >= 3), "sell": _grp(A, A.s <= -3, up=False), "buy_recent": _grp(A, (A.s >= 3) & rec), "sell_recent": _grp(A, (A.s <= -3) & rec, up=False)}
+    daily = {"buy": [], "sell": []}
+    for s, t in today.items():
+        sc0, px, atr = t["sc"], float(t["c"].iloc[-1]), t["atr"]
+        if -3 < sc0 < 3 or not atr: continue
+        buy = sc0 >= 3
+        g = A[A.s == sc0]
+        if len(g) < 30: g = A[A.s >= 3] if buy else A[A.s <= -3]
+        hit = (g.f > 0) if buy else (g.f < 0)
+        pos = [p[1] for p in t["parts"].values() if p[0].iloc[-1] > 0]; neg = [p[2] for p in t["parts"].values() if p[0].iloc[-1] < 0]
+        item = {"s": s, "price": r2(px), "score": sc0, "signal": "BUY" if buy else "SELL", "rate": r2(hit.mean() * 100, 0) if len(g) else None,
+                "n": int(len(g)), "avg": r2(g.f.mean() * 100) if len(g) else None, "atr": r2(atr / px * 100), "why": (pos if buy else neg)[:4], "watch": (neg if buy else pos)[:2]}
+        if buy: item.update(entry=r2(px), stop=r2(px - 1.2 * atr), target=r2(px + 1.8 * atr))
+        else: item.update(target=r2(px - 1.8 * atr))
+        daily["buy" if buy else "sell"].append(item)
+    daily["buy"].sort(key=lambda x: (-x["score"], -(x["rate"] or 0))); daily["sell"].sort(key=lambda x: (x["score"], -(x["rate"] or 0)))
+    daily["buy"], daily["sell"] = daily["buy"][:12], daily["sell"][:12]
+    daily["stats"] = dstats
+    # long-term
+    lstats, lbuy, lsell = None, [], []
+    if L:
+        B = pd.concat(L); lrec = B["i"] >= -(126 + LONG_H)
+        lstats = {"horizon_days": LONG_H, "stocks": len(L), "base_up": r2(float((B.f > 0).mean()) * 100, 1), "base_avg": r2(B.f.mean() * 100),
+                  "buy": _grp(B, B.s >= 4), "sell": _grp(B, B.s <= -2, up=False), "buy_recent": _grp(B, (B.s >= 4) & lrec)}
+    for s, t in today.items():
+        c = t["c"]; px = float(c.iloc[-1]); n = len(c); rep = (reports.get(s) or {}); f = rep.get("fund") or {}
+        adj, fpos, fneg, up = _fund_adj(f, px)
+        total = t["ls"] + adj
+        rating = "Strong Buy" if total >= 7 else "Buy" if total >= 4 else "Hold" if total >= 1 else "Reduce" if total >= -2 else "Sell"
+        ret = lambda d: float(c.iloc[-1] / c.iloc[-1 - d] - 1) * 100 if n > d else None
+        pos = [p[1] for p in t["lp"].values() if p[0].iloc[-1] > 0] + fpos; neg = [p[2] for p in t["lp"].values() if p[0].iloc[-1] < 0] + fneg
+        s200 = float(c.rolling(200).mean().iloc[-1]) if n >= 200 else None
+        item = {"s": s, "price": r2(px), "score": int(total), "rating": rating, "ret6": r2(ret(126)), "ret12": r2(ret(252)),
+                "off_high": r2((c.iloc[-1] / c.tail(252).max() - 1) * 100), "upside": r2(None if up is None else up * 100, 1),
+                "pe": r2(f.get("pe"), 1) if isinstance(f.get("pe"), (int, float)) else None,
+                "review": r2(s200) if s200 and px > s200 else None, "why": pos[:4], "watch": neg[:3]}
+        if rating in ("Strong Buy", "Buy"): lbuy.append(item)
+        elif rating in ("Reduce", "Sell"): lsell.append(item)
+    lbuy.sort(key=lambda x: -x["score"]); lsell.sort(key=lambda x: x["score"])
+    return {"asof": max(last_days).strftime("%Y-%m-%d"), "daily": daily, "long": {"buy": lbuy[:12], "sell": lsell[:12], "stats": lstats}}
+
+def update_predictions(data, reports=None):
+    out = build_predictions(data, reports or {})
+    out["updated"] = dt.datetime.now(IST).isoformat(timespec="minutes"); out["partial"] = bool(market_open(dt.datetime.now(IST)))
+    os.makedirs(DOCS_DIR, exist_ok=True)
+    with open(os.path.join(DOCS_DIR, FN("predictions.json")), "w") as f: _jd(out, f)
+    print(f"predictions.json written: {len(out['daily']['buy'])} daily buys, {len(out['daily']['sell'])} daily sells, {len(out['long']['buy'])} long-term buys, {len(out['long']['sell'])} long-term sells")
+
 # ---------- report ----------
 def build_report(demo=False):
     data = load(WATCHLIST, demo)
@@ -635,6 +776,8 @@ def build_report(demo=False):
     buys = [(s, r) for s, r in ranked if r["score"] >= MIN_BUY_SCORE][:TOP_N]
     avoid = [(s, r) for s, r in ranked[::-1] if r["score"] <= -2][:TOP_N]
     export_json(data, buys, avoid, demo, rows)
+    try: update_predictions(data, LAST_REPORTS)
+    except Exception as e: print(f"Predictions failed: {e}")
     if not demo: update_extra()
     if not demo: update_news()
     now = dt.datetime.now(IST).strftime(f"%d %b %Y, %I:%M %p {TZN}")
